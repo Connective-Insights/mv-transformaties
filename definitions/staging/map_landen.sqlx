@@ -1,0 +1,8 @@
+-- definitions/staging/map_landen.sqlx: de mappingtabel als code, onder versiebeheer
+config { type: "table", schema: "staging" }
+ 
+SELECT bronwaarde, land_iso FROM UNNEST([
+  STRUCT('NL' AS bronwaarde, 'NL' AS land_iso),
+  ('NLD', 'NL'), ('NEDERLAND', 'NL'), ('THE NETHERLANDS', 'NL'),
+  ('BE', 'BE'), ('BEL', 'BE'), ('BELGIË', 'BE'), ('BELGIE', 'BE'), ('BELGIUM', 'BE')
+])
