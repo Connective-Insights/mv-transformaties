@@ -1,1 +1,48 @@
-#zilver: één bestand per stg_-tabel
+-- definitions/staging/stg_orders.sqlx
+config {
+  type: "view",
+  schema: "staging",
+  tags: ["staging"],
+  description: "Eén rij per order, opgeschoond. Bedragen in euro's excl. btw; tijden in Europe/Amsterdam.",
+  columns: {
+    order_id: "Ordernummer uit de webshop (sleutel).",
+    besteld_op: "Moment van bestellen (TIMESTAMP, UTC).",
+    besteld_datum: "Besteldatum in Nederlandse tijd.",
+    status: "Genormaliseerde status: nieuw, betaald, verzonden, geannuleerd, geretourneerd.",
+    verzendkosten_excl_btw: "Verzendkosten excl. btw in euro's."
+  },
+  assertions: {
+    uniqueKey: ["order_id"],
+    nonNull: ["order_id", "klant_id", "besteld_op", "status"],
+    rowConditions: [
+      "status IN ('nieuw', 'betaald', 'verzonden', 'geannuleerd', 'geretourneerd', 'onbekend')",
+      "verzendkosten_excl_btw >= 0"
+    ]
+  }
+}
+
+SELECT
+  CAST(order_id AS STRING) AS order_id,
+  CAST(klant_id AS STRING) AS klant_id,
+  besteld_op,
+  DATE(besteld_op, 'Europe/Amsterdam') AS besteld_datum,
+  CASE LOWER(TRIM(status))
+    WHEN 'pending'   THEN 'nieuw'
+    WHEN 'paid'      THEN 'betaald'
+    WHEN 'shipped'   THEN 'verzonden'
+    WHEN 'cancelled' THEN 'geannuleerd'
+    WHEN 'canceled'  THEN 'geannuleerd'
+    WHEN 'returned'  THEN 'geretourneerd'
+    ELSE 'onbekend'
+  END AS status,
+  NULLIF(UPPER(TRIM(kortingscode)), '') AS kortingscode,
+  ROUND(IFNULL(verzendkosten_incl_btw, 0) / 1.21, 2) AS verzendkosten_excl_btw,
+  CASE
+    WHEN verzonden_op < besteld_op THEN NULL   -- onmogelijke volgorde: verzenddatum wissen
+    ELSE verzonden_op
+  END AS verzonden_op,
+  'webshop' AS dwh_bron,
+  TIMESTAMP_MILLIS(datastream_metadata.source_timestamp) AS dwh_bron_gewijzigd_op
+FROM ${ref("orders")}
+WHERE order_id IS NOT NULL
+  AND IFNULL(is_testorder, FALSE) = FALSE

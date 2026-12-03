@@ -1,0 +1,88 @@
+-- definitions/staging/stg_orderregels.sqlx
+config {
+  type: "view",
+  schema: "staging",
+  tags: ["staging"],
+  description: "Eén rij per orderregel (order_id + regel_nr), zonder regels van testorders. Bedragen in euro's excl. btw, niet afgerond.",
+  columns: {
+    order_id: "Ordernummer (tekst); koppelt met stg_orders.",
+    regel_nr: "Volgnummer van de regel binnen de order.",
+    product_id: "Productnummer (tekst).",
+    aantal: "Aantal stuks; negatief als de webshop een retour zo boekt.",
+    stukprijs_excl_btw: "Prijs per stuk excl. btw (minteken verwijderd, zie is_negatieve_regel).",
+    regelbedrag_excl_btw: "Regelbedrag excl. btw: het bronbedrag of het nagerekende bedrag, zie regelbedrag_herkomst.",
+    korting_excl_btw: "Korting op de regel excl. btw.",
+    btw_tarief: "Btw-tarief als fractie: 0, 0.09 of 0.21.",
+    regelbedrag_herkomst: "Welk bedrag gebruikt is en waarom: bron, herberekend: …, of onberekenbaar.",
+    is_negatieve_regel: "TRUE als prijs, bronbedrag of aantal negatief was (mogelijke retour)."
+  },
+  assertions: {
+    uniqueKey: ["order_id", "regel_nr"],
+    nonNull: ["order_id", "regel_nr", "btw_tarief", "aantal",
+              "stukprijs_excl_btw", "regelbedrag_excl_btw", "is_negatieve_regel"],
+    rowConditions: ["btw_tarief IN (0, 0.09, 0.21)"]
+  }
+}
+
+WITH bron AS (
+  SELECT
+    CAST(r.order_id AS STRING)                        AS order_id,
+    r.regel_nr,
+    CAST(r.product_id AS STRING)                      AS product_id,
+    r.aantal,
+    CAST(r.stukprijs_incl_btw   AS NUMERIC)           AS stukprijs_incl_btw,
+    CAST(r.regelbedrag_incl_btw AS NUMERIC)           AS regelbedrag_bron_incl_btw,
+    CAST(IFNULL(r.korting_incl_btw, 0) AS NUMERIC)    AS korting_incl_btw,
+    CAST(r.btw_tarief AS NUMERIC)                     AS btw_tarief
+  FROM ${ref("orderregels")} AS r
+  WHERE r.order_id IS NOT NULL
+    -- Regels van testorders weglaten, net als in stg_orders.
+    AND NOT EXISTS (
+      SELECT 1
+      FROM ${ref("orders")} AS o
+      WHERE o.order_id = r.order_id
+        AND o.is_testorder IS TRUE
+    )
+),
+
+berekend AS (
+  SELECT
+    *,
+    -- De herberekening staat op één plek; CASE en controle gebruiken dezelfde formule.
+    aantal * ABS(stukprijs_incl_btw) - korting_incl_btw  AS regelbedrag_herberekend_incl_btw
+  FROM bron
+),
+
+gekozen AS (
+  SELECT
+    *,
+    CASE
+      WHEN regelbedrag_bron_incl_btw IS NULL
+       AND regelbedrag_herberekend_incl_btw IS NULL      THEN 'onberekenbaar'
+      WHEN regelbedrag_bron_incl_btw IS NULL             THEN 'herberekend: bron leeg'
+      WHEN regelbedrag_bron_incl_btw = 0
+       AND regelbedrag_herberekend_incl_btw = 0          THEN 'bron'   -- echt gratis artikel
+      WHEN regelbedrag_bron_incl_btw <= 0                THEN 'herberekend: bron nul of negatief'
+      WHEN ABS(regelbedrag_bron_incl_btw - regelbedrag_herberekend_incl_btw) > 0.01
+                                                         THEN 'herberekend: bron wijkt af'
+      ELSE 'bron'
+    END AS regelbedrag_herkomst
+  FROM berekend
+)
+
+SELECT
+  order_id,
+  regel_nr,
+  product_id,
+  aantal,
+  ABS(stukprijs_incl_btw) / (1 + btw_tarief)                     AS stukprijs_excl_btw,
+  IF(regelbedrag_herkomst = 'bron',
+     regelbedrag_bron_incl_btw,
+     regelbedrag_herberekend_incl_btw) / (1 + btw_tarief)        AS regelbedrag_excl_btw,
+  korting_incl_btw / (1 + btw_tarief)                            AS korting_excl_btw,
+  btw_tarief,
+  regelbedrag_herkomst,
+  IFNULL(stukprijs_incl_btw < 0
+      OR regelbedrag_bron_incl_btw < 0
+      OR aantal < 0, FALSE)                                      AS is_negatieve_regel
+FROM gekozen
