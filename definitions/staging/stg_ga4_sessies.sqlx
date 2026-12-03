@@ -1,0 +1,112 @@
+-- definitions/staging/stg_ga4_sessies.sqlx
+config {
+  type: "incremental",
+  schema: "staging",
+  tags: ["staging"],
+  uniqueKey: ["sessie_sleutel"],
+  bigquery: {
+    partitionBy: "sessie_datum",
+    clusterBy: ["kanaalgroep"],
+    updatePartitionFilter:
+      "sessie_datum >= DATE_SUB(CURRENT_DATE('Europe/Amsterdam'), INTERVAL 5 DAY)"
+  },
+  description: "Eén rij per GA4-sessie (user_pseudo_id + ga_session_id). " +
+    "Herkomst = eerste event met een bron binnen de sessie " +
+    "(geen 'laatste niet-directe klik' zoals in GA4). " +
+    "Alleen volledige dagtabellen, geen intraday.",
+  columns: {
+    sessie_sleutel: "user_pseudo_id + '.' + ga_session_id.",
+    sessie_datum: "Datum waarop de sessie begon (tijdzone van de GA4-property).",
+    sessie_start_op: "Moment van het eerste event van de sessie.",
+    transaction_id: "Ordernummer van de eerste aankoop in de sessie, zonder MV-.",
+    aantal_transacties: "Aantal verschillende aankopen in de sessie.",
+    kanaalgroep: "MarktVizier-kanaalindeling, zie de CASE in dit bestand."
+  },
+  assertions: {
+    uniqueKey: ["sessie_sleutel"],
+    nonNull: ["sessie_sleutel", "sessie_datum", "user_pseudo_id"]
+  }
+}
+
+js {
+  // Eerste dag waarvoor sessies (opnieuw) worden geschreven.
+  const startIncrementeel = "DATE_SUB(CURRENT_DATE('Europe/Amsterdam'), INTERVAL 3 DAY)";
+  const startVolledig     = "DATE '2025-01-01'";
+}
+
+WITH events AS (
+  SELECT
+    PARSE_DATE('%Y%m%d', event_date) AS event_datum,
+    event_timestamp,
+    user_pseudo_id,
+    (SELECT MAX(value.int_value) FROM UNNEST(event_params)
+      WHERE key = 'ga_session_id') AS ga_session_id,
+    event_name,
+    -- voorvoegsel MV- sinds 1 maart 2026
+    REGEXP_REPLACE(ecommerce.transaction_id, r'^MV-', '') AS transaction_id,
+    LOWER(COALESCE(collected_traffic_source.manual_source,
+      (SELECT MAX(value.string_value) FROM UNNEST(event_params)
+        WHERE key = 'source'))) AS bron,
+    LOWER(COALESCE(collected_traffic_source.manual_medium,
+      (SELECT MAX(value.string_value) FROM UNNEST(event_params)
+        WHERE key = 'medium'))) AS medium,
+    LOWER(collected_traffic_source.manual_campaign_name) AS campagne,
+    collected_traffic_source.gclid AS gclid
+  FROM ${ref("events_*")}
+  -- Eén dag extra lezen, zodat sessies over middernacht compleet zijn.
+  -- De bovengrens sluit intraday-tabellen uit ('intraday_…' > '2026…').
+  WHERE _TABLE_SUFFIX BETWEEN
+        FORMAT_DATE('%Y%m%d', DATE_SUB(
+          ${when(incremental(), startIncrementeel, startVolledig)}, INTERVAL 1 DAY))
+    AND FORMAT_DATE('%Y%m%d', CURRENT_DATE('Europe/Amsterdam'))
+    AND user_pseudo_id IS NOT NULL
+),
+
+sessies AS (
+  SELECT
+    CONCAT(user_pseudo_id, '.', CAST(ga_session_id AS STRING)) AS sessie_sleutel,
+    MIN(event_datum) AS sessie_datum,
+    TIMESTAMP_MICROS(MIN(event_timestamp)) AS sessie_start_op,
+    ANY_VALUE(user_pseudo_id) AS user_pseudo_id,
+    ARRAY_AGG(bron IGNORE NULLS
+              ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS bron,
+    ARRAY_AGG(medium IGNORE NULLS
+              ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS medium,
+    ARRAY_AGG(campagne IGNORE NULLS
+              ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS campagne,
+    LOGICAL_OR(gclid IS NOT NULL) AS heeft_gclid,
+    ARRAY_AGG(IF(event_name = 'purchase', transaction_id, NULL) IGNORE NULLS
+              ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS transaction_id,
+    COUNT(DISTINCT IF(event_name = 'purchase', transaction_id, NULL)) AS aantal_transacties,
+    COUNT(*) AS aantal_events
+  FROM events
+  WHERE ga_session_id IS NOT NULL
+  GROUP BY sessie_sleutel
+  -- Alleen sessies die binnen het venster begonnen; de extra dag is alleen context.
+  HAVING MIN(event_datum) >= ${when(incremental(), startIncrementeel, startVolledig)}
+)
+
+SELECT
+  *,
+  CASE
+    WHEN heeft_gclid
+      OR (bron = 'google' AND medium IN ('cpc', 'ppc', 'paid'))
+      THEN 'Google Ads'
+    WHEN REGEXP_CONTAINS(bron, r'^(fb|ig)$|facebook|instagram|meta')
+     AND REGEXP_CONTAINS(medium, r'^(cpc|ppc|paid|paid[_-]?social|ads|paid[_-]?ads)$')
+      THEN 'Meta Ads'
+    WHEN REGEXP_CONTAINS(medium, r'^(e-?mail|newsletter|nieuwsbrief)$')
+      THEN 'E-mail'
+    WHEN medium = 'organic'
+      THEN 'Organisch zoeken'
+    WHEN medium IN ('social', 'social-network', 'sm')
+      OR REGEXP_CONTAINS(bron, r'facebook|instagram|pinterest|linkedin')
+      THEN 'Organisch social'
+    WHEN medium = 'referral'
+      THEN 'Verwijzing'
+    WHEN bron IS NULL OR bron = '(direct)'
+      THEN 'Direct'
+    ELSE 'Overig'
+  END AS kanaalgroep,
+  CURRENT_TIMESTAMP() AS dwh_geladen_op
+FROM sessies
